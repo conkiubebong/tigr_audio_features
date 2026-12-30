@@ -4,9 +4,29 @@
   "summary": "Windowed-sinc resampler (soxr HQ band edges), mixed-radix FFT of any length, STFT and ISTFT, librosa-compatible mel filterbanks and the Whisper log-mel input, on raw float32 blocks.",
   "domain": "math-data",
   "use_when": "Prepare audio for a speech model, or convert sample rates, without Python or a DLL.",
-  "keywords": ["audio", "resample", "fft", "stft", "mel", "log-mel", "whisper", "dsp"],
-  "latest": "",
-  "versions": {},
-  "imports": ["audio_features"],
-  "verified_targets": ["windows-x64"]
+  "keywords": [
+    "audio",
+    "resample",
+    "fft",
+    "stft",
+    "mel",
+    "log-mel",
+    "whisper",
+    "dsp"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_audio_features/releases/download/v0.1.0/tigr_audio_features-v0.1.0.zip",
+      "sha256": "72b66f64f8de2319ce41eee6097d4dedf5e76f4caa17b3b7a554395b122d0907",
+      "date": "2026-12-30",
+      "dependencies": {}
+    }
+  },
+  "imports": [
+    "audio_features"
+  ],
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
