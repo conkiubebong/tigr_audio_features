@@ -14,4 +14,6 @@ No module dependencies. `tigr_darray` has an FFT over `list[float]`; this module
 because it works on raw blocks and must not pull in the array library.
 
 The behaviour follows librosa (mel filterbank, STFT framing), transformers' WhisperFeatureExtractor
-and soxr's HQ band edges; no code is copied from them. Licence: not chosen yet.
+and soxr's HQ band edges; no code is copied or translated from them (see `LICENSE-UPSTREAM`).
+
+Licence: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`).

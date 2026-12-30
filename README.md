@@ -9,16 +9,24 @@ Audio features for speech models, written in Tigr with no dependency and no DLL.
 
 Data is passed as `float32` blocks of raw memory (`mem` addresses); list helpers are included.
 
-Not released yet: compile with `--path <folder of this repository>`.
+## Install
+
+```sh
+daomai install tigr_audio_features
+```
+
+## Quick start
 
 ```python
 from audio_features.resample import resample
 from audio_features.whisper import WhisperLogMel
 
+samples: list[float] = [0.0] * 22050          # one second of audio at 22.05 kHz
 speech: list[float] = resample(samples, 22050, 16000)
 front: WhisperLogMel = WhisperLogMel()
 mel: list[float] = front.features(speech)     # 80 rows of 3000 values
 front.close()
+print(len(speech), len(mel))                  # 16000 240000
 ```
 
 See [the API](audio_features/docs/README.md).
@@ -60,4 +68,6 @@ The tests read files through kernel32, so they run on Windows; the module itself
 
 ## Licence
 
-Not chosen yet.
+MIT OR Apache-2.0, at your option: [LICENSE-MIT](audio_features/LICENSE-MIT),
+[LICENSE-APACHE](audio_features/LICENSE-APACHE). No third-party code is included; see
+[LICENSE-UPSTREAM](audio_features/LICENSE-UPSTREAM).
