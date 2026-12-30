@@ -1,0 +1,72 @@
+"""The log-mel input of OpenAI Whisper, as transformers' WhisperFeatureExtractor computes it: 16 kHz,
+400 point Hann window, hop 160, Slaney mel bands (80, or 128 for large-v3), a 30 s window."""
+import math
+import mem
+
+from audio_features.buffers import alloc_f32, f32_from_list, f32_to_list
+from audio_features.mel import MelFilterbank
+from audio_features.stft import Stft
+
+RATE: int = 16000
+SEGMENT: int = 480000       # samples in one window
+FRAMES: int = 3000
+N_FFT: int = 400
+HOP: int = 160
+
+
+class WhisperLogMel:
+    """The tables of the transform; build once, use for every window. Call close() when done."""
+
+    mels: int
+    stft: Stft
+    bank: MelFilterbank
+    _power: int
+
+    def __init__(self, mels: int = 80) -> None:
+        self.mels = mels
+        self.stft = Stft(N_FFT, HOP)
+        self.bank = MelFilterbank(RATE, N_FFT, mels)
+        self._power = alloc_f32(N_FFT // 2 + 1)
+
+    def compute(self, source: int, count: int, target: int) -> None:
+        """One window: `count` float32 samples at `source` (silence after them, cut at SEGMENT) into
+        `target`, mels * FRAMES float32 values, band by band."""
+        have: int = max(0, min(count, SEGMENT))
+        top: float = -10.0
+        for t in range(FRAMES):
+            if self.stft.transform(source, have, t, SEGMENT):
+                self.stft.power_frame(self._power)
+                self.bank.apply(self._power, target + t * 4, FRAMES)
+                for m in range(self.mels):
+                    at: int = target + (m * FRAMES + t) * 4
+                    value: float = math.log(max(mem.read_f32(at), 0.0000000001)) / math.log(10.0)
+                    mem.write_f32(at, value)
+                    top = max(top, value)
+            else:
+                for m in range(self.mels):
+                    mem.write_f32(target + (m * FRAMES + t) * 4, -10.0)
+        floor: float = top - 8.0
+        for i in range(self.mels * FRAMES):
+            mem.write_f32(target + i * 4, (max(mem.read_f32(target + i * 4), floor) + 4.0) / 4.0)
+
+    def features(self, samples: list[float], start: int = 0) -> list[float]:
+        """compute() for lists: the window that begins at samples[start]."""
+        have: int = max(0, min(len(samples) - start, SEGMENT))
+        source: int = 0
+        target: int = 0
+        try:
+            source = alloc_f32(have)
+            for i in range(have):
+                mem.write_f32(source + i * 4, samples[start + i])
+            target = alloc_f32(self.mels * FRAMES)
+            self.compute(source, have, target)
+            return f32_to_list(target, self.mels * FRAMES)
+        finally:
+            mem.free(source)
+            mem.free(target)
+
+    def close(self) -> None:
+        self.stft.close()
+        self.bank.close()
+        mem.free(self._power)
+        self._power = 0

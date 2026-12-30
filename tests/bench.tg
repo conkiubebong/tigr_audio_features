@@ -1,0 +1,59 @@
+# Throughput, single thread. Build with --release.
+#   daomai build tests/bench.tg -o bench.exe --path <repo> --release
+import math
+import mem
+import time
+
+from audio_features.buffers import alloc_f32
+from audio_features.resample import Resampler, FAST, HQ, VHQ
+from audio_features.stft import Stft
+from audio_features.whisper import WhisperLogMel, SEGMENT, FRAMES
+
+SECONDS: int = 30
+
+
+def report(what: str, started: float, rounds: int) -> None:
+    each: float = (time.monotonic() - started) / float(rounds)
+    print(what, "ms", each * 1000.0, "x realtime", float(SECONDS) / each)
+
+
+def main() -> None:
+    source: int = alloc_f32(48000 * SECONDS)
+    for i in range(48000 * SECONDS):
+        mem.write_f32(source + i * 4, 0.3 * math.sin(float(i) * 0.05) + 0.001 * float(i % 7))
+    target: int = alloc_f32(48000 * SECONDS * 3)
+
+    rates: list[int] = [22050, 48000, 8000]
+    qualities: list[int] = [FAST, HQ, VHQ]
+    for rate in rates:
+        for q in qualities:
+            r: Resampler = Resampler(rate, 16000, q)
+            started: float = time.monotonic()
+            r.process(source, rate * SECONDS, target)
+            report("resample " + str(rate) + " -> 16000 quality " + str(q) + " 30 s:", started, 1)
+            r.close()
+
+    s: Stft = Stft(400, 160)
+    started = time.monotonic()
+    for i in range(5):
+        s.power(source, SEGMENT, target)
+    report("stft power 400/160 30 s:", started, 5)
+    s.close()
+    s = Stft(1024, 256)
+    started = time.monotonic()
+    for i in range(5):
+        s.power(source, SEGMENT, target)
+    report("stft power 1024/256 30 s:", started, 5)
+    s.close()
+
+    w: WhisperLogMel = WhisperLogMel()
+    started = time.monotonic()
+    for i in range(5):
+        w.compute(source, SEGMENT, target)
+    report("whisper log-mel 30 s:", started, 5)
+    w.close()
+    mem.free(source)
+    mem.free(target)
+
+
+main()

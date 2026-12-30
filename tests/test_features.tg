@@ -1,0 +1,64 @@
+# Mel filterbanks against librosa, Whisper log-mel against transformers, and no memory growth.
+#   daomai run --path <repo> tests/test_features.tg <repo>/tests/vectors
+import mem
+
+from audio_features.buffers import f32_to_list
+from audio_features.mel import MelFilterbank, hz_to_mel, mel_to_hz
+from audio_features.resample import Resampler
+from audio_features.stft import Stft
+from audio_features.whisper import WhisperLogMel, FRAMES
+from support import require, floats, compare, private_bytes
+
+
+def whisper(mels: int, x: list[float]) -> None:
+    w: WhisperLogMel = WhisperLogMel(mels)
+    got: list[float] = w.features(x)
+    require(len(got) == mels * FRAMES, "size")
+    picked: list[float] = []
+    for m in range(mels):
+        for t in range(12):
+            picked.append(got[m * FRAMES + t * 4])
+    compare("whisper " + str(mels) + " vs transformers", picked, floats("whisper_" + str(mels) + ".f32"), 0.0001)
+    w.close()
+
+
+def churn() -> None:
+    w: WhisperLogMel = WhisperLogMel()
+    s: Stft = Stft(256, 64)
+    r: Resampler = Resampler(22050, 16000)
+    b: MelFilterbank = MelFilterbank(16000, 256, 20)
+    quiet: list[float] = w.features([0.5, -0.5])
+    require(len(quiet) == 80 * FRAMES, "short signal")
+    w.close()
+    s.close()
+    r.close()
+    r.close()
+    b.close()
+
+
+def main() -> None:
+    htk: MelFilterbank = MelFilterbank(16000, 512, 40, 50.0, 7000.0, True, False)
+    compare("mel htk vs librosa", f32_to_list(htk.weights, htk.bands * htk.bins), floats("mel_htk.f32"), 0.000001)
+    htk.close()
+    slaney: MelFilterbank = MelFilterbank(22050, 1024, 64)
+    compare("mel slaney vs librosa", f32_to_list(slaney.weights, slaney.bands * slaney.bins), floats("mel_slaney.f32"), 0.000001)
+    slaney.close()
+    require(abs(mel_to_hz(hz_to_mel(3000.0)) - 3000.0) < 0.000001, "slaney scale round trip")
+    require(abs(mel_to_hz(hz_to_mel(3000.0, True), True) - 3000.0) < 0.000001, "htk scale round trip")
+
+    x: list[float] = floats("signal.f32")
+    whisper(80, x)
+    whisper(128, x)
+
+    for i in range(3):
+        churn()
+    before: int = private_bytes()
+    for i in range(30):
+        churn()
+    grown: int = private_bytes() - before
+    print("private bytes growth over 30 build/use/close cycles", grown)
+    require(grown < 8 * 1024 * 1024, "memory grows")
+    print("ok")
+
+
+main()

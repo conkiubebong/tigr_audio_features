@@ -1,0 +1,75 @@
+"""Mel filterbank, as librosa.filters.mel: triangular bands, Slaney or HTK scale, optional area
+normalisation."""
+import math
+import mem
+
+from audio_features.buffers import alloc_f32
+
+
+def hz_to_mel(hz: float, htk: bool = False) -> float:
+    if htk:
+        return 2595.0 * math.log(1.0 + hz / 700.0) / math.log(10.0)
+    if hz < 1000.0:
+        return hz * 3.0 / 200.0
+    return 15.0 + math.log(hz / 1000.0) * 27.0 / math.log(6.4)
+
+
+def mel_to_hz(mel: float, htk: bool = False) -> float:
+    if htk:
+        return 700.0 * (math.exp(mel / 2595.0 * math.log(10.0)) - 1.0)
+    if mel < 15.0:
+        return mel * 200.0 / 3.0
+    return 1000.0 * math.exp((mel - 15.0) * math.log(6.4) / 27.0)
+
+
+class MelFilterbank:
+    """`bands` rows of `bins` = n_fft // 2 + 1 weights. `fmax` 0 means half the sample rate.
+    `slaney_norm` scales every band to unit area (librosa's norm="slaney"). Call close() when done."""
+
+    bands: int
+    bins: int
+    weights: int            # float32, bands * bins, row by row
+    first: list[int]        # the non-zero part of each row
+    last: list[int]
+
+    def __init__(self, sample_rate: int, n_fft: int, bands: int, fmin: float = 0.0, fmax: float = 0.0, htk: bool = False, slaney_norm: bool = True) -> None:
+        top: float = fmax if fmax > 0.0 else float(sample_rate) / 2.0
+        if sample_rate <= 0 or n_fft < 2 or bands < 1 or fmin < 0.0 or fmin >= top:
+            raise ValueError("invalid mel filterbank parameters")
+        self.bands = bands
+        self.bins = n_fft // 2 + 1
+        self.first = []
+        self.last = []
+        low: float = hz_to_mel(fmin, htk)
+        high: float = hz_to_mel(top, htk)
+        edges: list[float] = []
+        for i in range(bands + 2):
+            edges.append(mel_to_hz(low + (high - low) * float(i) / float(bands + 1), htk))
+        self.weights = alloc_f32(bands * self.bins)
+        for m in range(bands):
+            first: int = self.bins
+            last: int = 0
+            scale: float = 2.0 / (edges[m + 2] - edges[m]) if slaney_norm else 1.0
+            for k in range(self.bins):
+                hz: float = float(k) * float(sample_rate) / float(n_fft)
+                rise: float = (hz - edges[m]) / (edges[m + 1] - edges[m])
+                fall: float = (edges[m + 2] - hz) / (edges[m + 2] - edges[m + 1])
+                w: float = max(0.0, min(rise, fall)) * scale
+                mem.write_f32(self.weights + (m * self.bins + k) * 4, w)
+                if w > 0.0:
+                    first = min(first, k)
+                    last = max(last, k + 1)
+            self.first.append(min(first, last))
+            self.last.append(last)
+
+    def apply(self, power: int, target: int, stride: int = 1) -> None:
+        """One frame: `bins` float32 powers at `power` -> band m at target + m * stride * 4
+        (stride 1 for a row, the frame count for a bands x frames matrix)."""
+        for m in range(self.bands):
+            first: int = self.first[m]
+            row: int = self.weights + (m * self.bins + first) * 4
+            mem.write_f32(target + m * stride * 4, mem.dot_f32_span(row, power + first * 4, self.last[m] - first))
+
+    def close(self) -> None:
+        mem.free(self.weights)
+        self.weights = 0

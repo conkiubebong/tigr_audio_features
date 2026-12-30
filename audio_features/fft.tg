@@ -1,0 +1,285 @@
+"""FFT of any length on raw memory: a mixed-radix Stockham transform (radix 4 and 2 written out, other
+primes by direct sums, so a large prime length costs n * p) and the real-signal forms of it.
+
+Sizes such as 400 = 2^4 * 5^2 (Whisper) or powers of two are fast."""
+import math
+import mem
+
+PI: float = 3.141592653589793
+
+
+def _factors(n: int) -> list[int]:
+    out: list[int] = []
+    while n % 4 == 0:
+        out.append(4)
+        n //= 4
+    p: int = 2
+    while p * p <= n:
+        while n % p == 0:
+            out.append(p)
+            n //= p
+        p += 1
+    if n > 1:
+        out.append(n)
+    return out
+
+
+class Fft:
+    """Forward complex transform of `n` points, interleaved (re, im) float64. Call close() when done."""
+
+    n: int
+    radices: list[int]
+    cosines: int        # cos(2 pi t / n), float64
+    sines: int
+    data: int           # the caller fills this with 2 n values; run() says where the result is
+    _other: int
+    _scratch: int
+
+    def __init__(self, n: int) -> None:
+        if n < 1 or n > 1048576:
+            raise ValueError("FFT length must be between 1 and 1048576")
+        self.n = n
+        self.radices = _factors(n)
+        widest: int = 1
+        for p in self.radices:
+            widest = max(widest, p)
+        self.cosines = mem.alloc(n * 8)
+        self.sines = mem.alloc(n * 8)
+        self.data = mem.alloc(n * 16)
+        self._other = mem.alloc(n * 16)
+        self._scratch = mem.alloc(widest * 16)
+        for t in range(n):
+            a: float = 2.0 * PI * float(t) / float(n)
+            mem.write_f64(self.cosines + t * 8, math.cos(a))
+            mem.write_f64(self.sines + t * 8, math.sin(a))
+
+    def run(self) -> int:
+        """Transforms `data` and returns the address of the 2 n results (`data` or the second buffer);
+        the contents of `data` are lost."""
+        n: int = self.n
+        x: int = self.data
+        y: int = self._other
+        length: int = n
+        stride: int = 1
+        for p in self.radices:
+            m: int = length // p
+            for k in range(m):
+                turn: int = k * stride
+                if p == 4:
+                    c1: float = mem.read_f64(self.cosines + turn * 8)
+                    s1: float = -mem.read_f64(self.sines + turn * 8)
+                    c2: float = mem.read_f64(self.cosines + turn * 16)
+                    s2: float = -mem.read_f64(self.sines + turn * 16)
+                    c3: float = mem.read_f64(self.cosines + turn * 24)
+                    s3: float = -mem.read_f64(self.sines + turn * 24)
+                    for q in range(stride):
+                        base: int = x + (q + stride * k) * 16
+                        jump: int = stride * m * 16
+                        ar: float = mem.read_f64(base)
+                        ai: float = mem.read_f64(base + 8)
+                        br: float = mem.read_f64(base + jump)
+                        bi: float = mem.read_f64(base + jump + 8)
+                        cr: float = mem.read_f64(base + 2 * jump)
+                        ci: float = mem.read_f64(base + 2 * jump + 8)
+                        dr: float = mem.read_f64(base + 3 * jump)
+                        di: float = mem.read_f64(base + 3 * jump + 8)
+                        t0r: float = ar + cr
+                        t0i: float = ai + ci
+                        t1r: float = ar - cr
+                        t1i: float = ai - ci
+                        t2r: float = br + dr
+                        t2i: float = bi + di
+                        t3r: float = br - dr
+                        t3i: float = bi - di
+                        out: int = y + (q + stride * 4 * k) * 16
+                        step: int = stride * 16
+                        mem.write_f64(out, t0r + t2r)
+                        mem.write_f64(out + 8, t0i + t2i)
+                        ur: float = t1r + t3i
+                        ui: float = t1i - t3r
+                        mem.write_f64(out + step, ur * c1 - ui * s1)
+                        mem.write_f64(out + step + 8, ur * s1 + ui * c1)
+                        ur = t0r - t2r
+                        ui = t0i - t2i
+                        mem.write_f64(out + 2 * step, ur * c2 - ui * s2)
+                        mem.write_f64(out + 2 * step + 8, ur * s2 + ui * c2)
+                        ur = t1r - t3i
+                        ui = t1i + t3r
+                        mem.write_f64(out + 3 * step, ur * c3 - ui * s3)
+                        mem.write_f64(out + 3 * step + 8, ur * s3 + ui * c3)
+                elif p == 2:
+                    c: float = mem.read_f64(self.cosines + turn * 8)
+                    s: float = -mem.read_f64(self.sines + turn * 8)
+                    for q in range(stride):
+                        base = x + (q + stride * k) * 16
+                        jump = stride * m * 16
+                        ar = mem.read_f64(base)
+                        ai = mem.read_f64(base + 8)
+                        br = mem.read_f64(base + jump)
+                        bi = mem.read_f64(base + jump + 8)
+                        out = y + (q + stride * 2 * k) * 16
+                        mem.write_f64(out, ar + br)
+                        mem.write_f64(out + 8, ai + bi)
+                        ur = ar - br
+                        ui = ai - bi
+                        mem.write_f64(out + stride * 16, ur * c - ui * s)
+                        mem.write_f64(out + stride * 16 + 8, ur * s + ui * c)
+                else:
+                    unit: int = n // p
+                    for q in range(stride):
+                        for r in range(p):
+                            at: int = x + (q + stride * (k + m * r)) * 16
+                            mem.write_f64(self._scratch + r * 16, mem.read_f64(at))
+                            mem.write_f64(self._scratch + r * 16 + 8, mem.read_f64(at + 8))
+                        for j in range(p):
+                            sr: float = 0.0
+                            si: float = 0.0
+                            w: int = 0
+                            for r in range(p):
+                                wc: float = mem.read_f64(self.cosines + w * unit * 8)
+                                ws: float = -mem.read_f64(self.sines + w * unit * 8)
+                                vr: float = mem.read_f64(self._scratch + r * 16)
+                                vi: float = mem.read_f64(self._scratch + r * 16 + 8)
+                                sr += vr * wc - vi * ws
+                                si += vr * ws + vi * wc
+                                w += j
+                                if w >= p:
+                                    w -= p
+                            tc: float = mem.read_f64(self.cosines + (j * turn) % n * 8)
+                            ts: float = -mem.read_f64(self.sines + (j * turn) % n * 8)
+                            out = y + (q + stride * (p * k + j)) * 16
+                            mem.write_f64(out, sr * tc - si * ts)
+                            mem.write_f64(out + 8, sr * ts + si * tc)
+            length = m
+            stride *= p
+            swap: int = x
+            x = y
+            y = swap
+        return x
+
+    def close(self) -> None:
+        mem.free(self.cosines)
+        mem.free(self.sines)
+        mem.free(self.data)
+        mem.free(self._other)
+        mem.free(self._scratch)
+        self.cosines = 0
+        self.sines = 0
+        self.data = 0
+        self._other = 0
+        self._scratch = 0
+
+
+class RealFft:
+    """Real signal of `n` samples <-> the bins 0 .. n // 2 of its transform (unnormalised forward,
+    inverse divided by n, as numpy.fft.rfft / irfft). An even `n` costs one n / 2 point complex FFT."""
+
+    n: int
+    bins: int
+    half: bool
+    fft: Fft
+    frame: int          # n float64 input samples of forward_frame(), output of inverse()
+    spectrum: int       # bins interleaved float64 (re, im)
+    _cos: int
+    _sin: int
+
+    def __init__(self, n: int) -> None:
+        if n < 2:
+            raise ValueError("a real FFT needs at least 2 samples")
+        self.n = n
+        self.bins = n // 2 + 1
+        self.half = n % 2 == 0
+        self.fft = Fft(n // 2 if self.half else n)
+        self.frame = mem.alloc(n * 8)
+        self.spectrum = mem.alloc(self.bins * 16)
+        self._cos = mem.alloc(self.bins * 8)
+        self._sin = mem.alloc(self.bins * 8)
+        for k in range(self.bins):
+            a: float = 2.0 * PI * float(k) / float(n)
+            mem.write_f64(self._cos + k * 8, math.cos(a))
+            mem.write_f64(self._sin + k * 8, math.sin(a))
+
+    def forward_frame(self) -> None:
+        """`frame` -> `spectrum`."""
+        work: int = self.fft.data
+        if not self.half:
+            for i in range(self.n):
+                mem.write_f64(work + i * 16, mem.read_f64(self.frame + i * 8))
+                mem.write_f64(work + i * 16 + 8, 0.0)
+            full: int = self.fft.run()
+            mem.copy(self.spectrum, full, self.bins * 16)
+            return
+        # even and odd samples are the real and imaginary parts of a half-length signal
+        mem.copy(work, self.frame, self.n * 8)
+        z: int = self.fft.run()
+        h: int = self.n // 2
+        for k in range(h + 1):
+            a: int = k % h
+            b: int = (h - k) % h
+            ar: float = mem.read_f64(z + a * 16)
+            ai: float = mem.read_f64(z + a * 16 + 8)
+            br: float = mem.read_f64(z + b * 16)
+            bi: float = mem.read_f64(z + b * 16 + 8)
+            er: float = 0.5 * (ar + br)
+            ei: float = 0.5 * (ai - bi)
+            odd_r: float = 0.5 * (ai + bi)
+            odd_i: float = 0.5 * (br - ar)
+            c: float = mem.read_f64(self._cos + k * 8)
+            s: float = mem.read_f64(self._sin + k * 8)
+            mem.write_f64(self.spectrum + k * 16, er + odd_r * c + odd_i * s)
+            mem.write_f64(self.spectrum + k * 16 + 8, ei + odd_i * c - odd_r * s)
+
+    def inverse(self) -> None:
+        """`spectrum` -> `frame` (the imaginary parts of bin 0 and, for even n, bin n / 2 are ignored)."""
+        work: int = self.fft.data
+        scale: float = 1.0 / float(self.n)
+        if not self.half:
+            for i in range(self.n):
+                k: int = i if i < self.bins else self.n - i
+                im: float = mem.read_f64(self.spectrum + k * 16 + 8)
+                if i >= self.bins:
+                    im = -im
+                if i == 0:
+                    im = 0.0
+                # inverse = conjugate of the forward transform of the conjugate
+                mem.write_f64(work + i * 16, mem.read_f64(self.spectrum + k * 16))
+                mem.write_f64(work + i * 16 + 8, -im)
+            full: int = self.fft.run()
+            for i in range(self.n):
+                mem.write_f64(self.frame + i * 8, mem.read_f64(full + i * 16) * scale)
+            return
+        h: int = self.n // 2
+        for k in range(h):
+            ar: float = mem.read_f64(self.spectrum + k * 16)
+            ai: float = mem.read_f64(self.spectrum + k * 16 + 8)
+            br: float = mem.read_f64(self.spectrum + (h - k) * 16)
+            bi: float = mem.read_f64(self.spectrum + (h - k) * 16 + 8)
+            if k == 0:
+                ai = 0.0
+                bi = 0.0
+            er: float = 0.5 * (ar + br)
+            ei: float = 0.5 * (ai - bi)
+            dr: float = 0.5 * (ar - br)
+            di: float = 0.5 * (ai + bi)
+            c: float = mem.read_f64(self._cos + k * 8)
+            s: float = mem.read_f64(self._sin + k * 8)
+            odd_r: float = dr * c - di * s
+            odd_i: float = dr * s + di * c
+            mem.write_f64(work + k * 16, er - odd_i)
+            mem.write_f64(work + k * 16 + 8, -(ei + odd_r))
+        z: int = self.fft.run()
+        back: float = 1.0 / float(h)
+        for i in range(h):
+            mem.write_f64(self.frame + i * 16, mem.read_f64(z + i * 16) * back)
+            mem.write_f64(self.frame + i * 16 + 8, -mem.read_f64(z + i * 16 + 8) * back)
+
+    def close(self) -> None:
+        self.fft.close()
+        mem.free(self.frame)
+        mem.free(self.spectrum)
+        mem.free(self._cos)
+        mem.free(self._sin)
+        self.frame = 0
+        self.spectrum = 0
+        self._cos = 0
+        self._sin = 0

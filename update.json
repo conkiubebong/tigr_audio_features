@@ -1,0 +1,12 @@
+{
+  "name": "tigr_audio_features",
+  "description": "Audio features for speech models in Tigr: resampling, FFT, STFT/ISTFT, mel filterbanks and Whisper log-mel.",
+  "summary": "Windowed-sinc resampler (soxr HQ band edges), mixed-radix FFT of any length, STFT and ISTFT, librosa-compatible mel filterbanks and the Whisper log-mel input, on raw float32 blocks.",
+  "domain": "math-data",
+  "use_when": "Prepare audio for a speech model, or convert sample rates, without Python or a DLL.",
+  "keywords": ["audio", "resample", "fft", "stft", "mel", "log-mel", "whisper", "dsp"],
+  "latest": "",
+  "versions": {},
+  "imports": ["audio_features"],
+  "verified_targets": ["windows-x64"]
+}

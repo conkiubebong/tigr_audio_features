@@ -1,0 +1,108 @@
+# Resampler against soxr HQ, pass band and alias rejection, streaming equals one-shot.
+#   daomai run --path <repo> tests/test_resample.tg <repo>/tests/vectors
+import math
+import mem
+
+from audio_features.buffers import alloc_f32, f32_from_list, f32_to_list
+from audio_features.resample import Resampler, resample, FAST, HQ, VHQ
+from support import require, floats, compare
+
+PI: float = 3.141592653589793
+
+
+def tone(rate: int, hz: float, count: int) -> list[float]:
+    out: list[float] = []
+    for i in range(count):
+        out.append(0.5 * math.sin(2.0 * PI * hz * float(i) / float(rate)))
+    return out
+
+
+def against_soxr(from_rate: int, to_rate: int) -> None:
+    name: str = str(from_rate) + "_" + str(to_rate)
+    got: list[float] = resample(floats("in_" + name + ".f32"), from_rate, to_rate)
+    want: list[float] = floats("soxr_" + name + ".f32")
+    require(abs(len(got) - len(want)) <= 1, "length " + name)
+    n: int = min(len(got), len(want))
+    # the two treat the edges differently: compare away from them
+    middle: list[float] = []
+    reference: list[float] = []
+    for i in range(400, n - 400):
+        middle.append(got[i])
+        reference.append(want[i])
+    compare("vs soxr " + name, middle, reference, 0.005)
+
+
+def worst_tone(from_rate: int, to_rate: int, hz: float, quality: int, keep: bool) -> float:
+    """Error of a tone that must survive, or what is left of one that must disappear."""
+    got: list[float] = resample(tone(from_rate, hz, from_rate // 4), from_rate, to_rate, quality)
+    want: list[float] = tone(to_rate, hz, len(got))
+    worst: float = 0.0
+    for i in range(600, len(got) - 600):
+        worst = max(worst, abs(got[i] - (want[i] if keep else 0.0)))
+    return worst
+
+
+def streaming(from_rate: int, to_rate: int) -> None:
+    x: list[float] = floats("in_22050_16000.f32")
+    r: Resampler = Resampler(from_rate, to_rate)
+    source: int = f32_from_list(x)
+    whole: int = alloc_f32(r.output_length(len(x)))
+    n: int = r.process(source, len(x), whole)
+    pieces: int = alloc_f32(n + 8)
+    sizes: list[int] = [1, 0, 7, 160, 3, 1000, 441]
+    done: int = 0
+    made: int = 0
+    step: int = 0
+    while done < len(x):
+        count: int = min(sizes[step % len(sizes)], len(x) - done)
+        require(made + r.pending(count) <= n + 8, "pending bound")
+        made += r.push(source + done * 4, count, pieces + made * 4)
+        done += count
+        step += 1
+    made += r.flush(pieces + made * 4)
+    require(made == n, "streamed length " + str(made) + " / " + str(n))
+    for i in range(n):
+        require(mem.read_f32(pieces + i * 4) == mem.read_f32(whole + i * 4), "streamed sample " + str(i))
+    require(r.pending(0) == 0, "reset after flush")
+    r.close()
+    mem.free(source)
+    mem.free(whole)
+    mem.free(pieces)
+
+
+def main() -> None:
+    against_soxr(22050, 16000)
+    against_soxr(8000, 16000)
+    against_soxr(48000, 16000)
+    against_soxr(16000, 44100)
+
+    qualities: list[int] = [FAST, HQ, VHQ]
+    limits: list[float] = [0.0001, 0.000003, 0.000003]
+    for q in range(3):
+        kept: float = worst_tone(48000, 16000, 6000.0, qualities[q], True)
+        gone: float = worst_tone(48000, 16000, 9000.0, qualities[q], False)
+        print("quality", qualities[q], "6 kHz error", kept, "9 kHz alias left", gone)
+        require(kept < limits[q], "pass band")
+        require(gone < limits[q], "alias rejection")
+    # a ratio with more phases than the table holds (interpolated filter)
+    odd: float = worst_tone(44101, 16000, 1000.0, HQ, True)
+    print("44101 -> 16000 error", odd)
+    require(odd < 0.00001, "interpolated phases")
+
+    streaming(22050, 16000)
+    streaming(16000, 48000)
+    streaming(44101, 16000)
+    streaming(16000, 16000)
+    empty: list[float] = []
+    require(len(resample(empty, 22050, 16000)) == 0, "empty input")
+    refused: int = 0
+    try:
+        bad: Resampler = Resampler(0, 16000)
+        bad.close()
+    except ValueError:
+        refused = 1
+    require(refused == 1, "rate 0 refused")
+    print("ok")
+
+
+main()

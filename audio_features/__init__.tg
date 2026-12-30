@@ -1,0 +1,12 @@
+"""Audio features for speech models, without dependencies: resampling, FFT, STFT / ISTFT, mel
+filterbanks and Whisper's log-mel. Import from the submodules:
+
+    from audio_features.resample import Resampler, resample, FAST, HQ, VHQ
+    from audio_features.fft import Fft, RealFft
+    from audio_features.stft import Stft, window
+    from audio_features.mel import MelFilterbank, hz_to_mel, mel_to_hz
+    from audio_features.whisper import WhisperLogMel
+    from audio_features.buffers import alloc_f32, f32_from_list, f32_to_list
+"""
+
+VERSION: str = "0.1.0"

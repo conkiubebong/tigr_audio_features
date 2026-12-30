@@ -1,0 +1,166 @@
+"""Short-time Fourier transform and its inverse, with the framing of librosa.stft / torch.stft."""
+import math
+import mem
+
+from audio_features.fft import RealFft
+
+PI: float = 3.141592653589793
+
+
+def window(kind: str, length: int, periodic: bool = True) -> list[float]:
+    """"hann", "hamming", "blackman" or "rect". Periodic (for spectra) or symmetric (for filter design)."""
+    if length < 1:
+        raise ValueError("window length must be positive")
+    span: float = float(length) if periodic else float(max(length - 1, 1))
+    out: list[float] = []
+    for i in range(length):
+        a: float = 2.0 * PI * float(i) / span
+        if kind == "hann":
+            out.append(0.5 - 0.5 * math.cos(a))
+        elif kind == "hamming":
+            out.append(0.54 - 0.46 * math.cos(a))
+        elif kind == "blackman":
+            out.append(0.42 - 0.5 * math.cos(a) + 0.08 * math.cos(2.0 * a))
+        elif kind == "rect":
+            out.append(1.0)
+        else:
+            raise ValueError("unknown window " + kind)
+    return out
+
+
+class Stft:
+    """Frame t holds the samples t * hop - pad .. t * hop - pad + n_fft - 1, with pad = n_fft // 2 when
+    `center` (and silence or the mirrored signal outside it, by `pad_mode` "constant" or "reflect").
+    A window shorter than n_fft is centred in the frame. Call close() when done."""
+
+    n_fft: int
+    hop: int
+    bins: int
+    pad: int
+    reflect: bool
+    real: RealFft
+    coefficients: int       # n_fft float64 window values
+
+    def __init__(self, n_fft: int, hop: int, win_length: int = 0, kind: str = "hann", center: bool = True, pad_mode: str = "reflect") -> None:
+        if hop < 1:
+            raise ValueError("hop must be positive")
+        length: int = n_fft if win_length == 0 else win_length
+        if length < 1 or length > n_fft:
+            raise ValueError("window length must be between 1 and n_fft")
+        if pad_mode != "reflect" and pad_mode != "constant":
+            raise ValueError("pad_mode must be reflect or constant")
+        values: list[float] = window(kind, length)
+        self.n_fft = n_fft
+        self.hop = hop
+        self.bins = n_fft // 2 + 1
+        self.pad = n_fft // 2 if center else 0
+        self.reflect = pad_mode == "reflect"
+        self.real = RealFft(n_fft)
+        self.coefficients = mem.alloc(n_fft * 8)
+        left: int = (n_fft - length) // 2
+        for i in range(length):
+            mem.write_f64(self.coefficients + (left + i) * 8, values[i])
+
+    def frames(self, count: int) -> int:
+        """Frames of a signal of `count` samples."""
+        padded: int = count + 2 * self.pad
+        if count <= 0 or padded < self.n_fft:
+            return 0
+        return 1 + (padded - self.n_fft) // self.hop
+
+    def transform(self, source: int, count: int, t: int, length: int = -1) -> bool:
+        """Frame t of the signal into real.spectrum. `source` holds `count` float32 samples; a `length`
+        above `count` extends the signal with silence before the edges are mirrored.
+        Returns False, without transforming, when every sample of the frame is zero."""
+        total: int = count if length < 0 else length
+        begin: int = t * self.hop - self.pad
+        frame: int = self.real.frame
+        loud: bool = False
+        for i in range(self.n_fft):
+            s: int = begin + i
+            if s < 0 or s >= total:
+                if not self.reflect or total < 2:
+                    s = -1
+                else:
+                    period: int = 2 * total - 2
+                    s = s % period
+                    if s < 0:
+                        s += period
+                    if s >= total:
+                        s = period - s
+            v: float = 0.0
+            if s >= 0 and s < count:
+                v = mem.read_f32(source + s * 4)
+            if v != 0.0:
+                loud = True
+            mem.write_f64(frame + i * 8, v * mem.read_f64(self.coefficients + i * 8))
+        if loud:
+            self.real.forward_frame()
+        return loud
+
+    def _clear_spectrum(self) -> None:
+        mem.fill(self.real.spectrum, 0, self.bins * 16)
+
+    def complex(self, source: int, count: int, target: int) -> int:
+        """All frames as float32 pairs (re, im) into `target`, frames * bins * 2 values row by row.
+        Returns the number of frames."""
+        frames: int = self.frames(count)
+        for t in range(frames):
+            if not self.transform(source, count, t):
+                self._clear_spectrum()
+            row: int = target + t * self.bins * 8
+            for k in range(self.bins * 2):
+                mem.write_f32(row + k * 4, mem.read_f64(self.real.spectrum + k * 8))
+        return frames
+
+    def power_frame(self, target: int) -> None:
+        """|spectrum|^2 of the last transform() as `bins` float32 values."""
+        spectrum: int = self.real.spectrum
+        for k in range(self.bins):
+            re: float = mem.read_f64(spectrum + k * 16)
+            im: float = mem.read_f64(spectrum + k * 16 + 8)
+            mem.write_f32(target + k * 4, re * re + im * im)
+
+    def power(self, source: int, count: int, target: int) -> int:
+        """All frames of |X|^2 into `target`, frames * bins float32 values row by row."""
+        frames: int = self.frames(count)
+        for t in range(frames):
+            row: int = target + t * self.bins * 4
+            if self.transform(source, count, t):
+                self.power_frame(row)
+            else:
+                mem.fill(row, 0, self.bins * 4)
+        return frames
+
+    def inverse(self, spectra: int, frames: int, target: int, count: int) -> None:
+        """Overlap-add of `frames` rows as complex() writes them into `count` float32 samples, divided by
+        the summed squared window (librosa.istft / torch.istft)."""
+        sums: int = mem.alloc(count * 8 + 8)
+        weights: int = mem.alloc(count * 8 + 8)
+        try:
+            for t in range(frames):
+                row: int = spectra + t * self.bins * 8
+                for k in range(self.bins * 2):
+                    mem.write_f64(self.real.spectrum + k * 8, mem.read_f32(row + k * 4))
+                self.real.inverse()
+                begin: int = t * self.hop - self.pad
+                for i in range(self.n_fft):
+                    s: int = begin + i
+                    if s >= 0 and s < count:
+                        w: float = mem.read_f64(self.coefficients + i * 8)
+                        mem.write_f64(sums + s * 8, mem.read_f64(sums + s * 8) + w * mem.read_f64(self.real.frame + i * 8))
+                        mem.write_f64(weights + s * 8, mem.read_f64(weights + s * 8) + w * w)
+            for s in range(count):
+                weight: float = mem.read_f64(weights + s * 8)
+                value: float = 0.0
+                if weight > 0.00000000001:
+                    value = mem.read_f64(sums + s * 8) / weight
+                mem.write_f32(target + s * 4, value)
+        finally:
+            mem.free(sums)
+            mem.free(weights)
+
+    def close(self) -> None:
+        self.real.close()
+        mem.free(self.coefficients)
+        self.coefficients = 0

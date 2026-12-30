@@ -1,0 +1,216 @@
+"""Sample rate conversion: a Kaiser-windowed sinc polyphase filter, linear phase and without delay,
+one-shot or in pieces. The inner product runs in mem.dot_f32_span (SIMD).
+
+Qualities (stop band attenuation, end of the flat pass band as a part of the lower Nyquist):
+FAST 80 dB, 0.85; HQ 125 dB, 0.913 (the band edges of soxr "HQ"); VHQ 150 dB, 0.95."""
+import math
+import mem
+
+from audio_features.buffers import alloc_f32, f32_from_list, f32_to_list
+
+FAST: int = 0
+HQ: int = 1
+VHQ: int = 2
+PI: float = 3.141592653589793
+# above this many phases the filter is tabulated this finely and interpolated between neighbours
+_MAX_PHASES: int = 1024
+_MAX_RATE: int = 10000000
+
+
+def _gcd(a: int, b: int) -> int:
+    while b != 0:
+        rest: int = a % b
+        a = b
+        b = rest
+    return a
+
+
+def _bessel_i0(x: float) -> float:
+    total: float = 1.0
+    term: float = 1.0
+    for k in range(1, 60):
+        term *= (x / 2.0) / float(k)
+        total += term * term
+        if term * term < total * 0.00000000000000001:
+            break
+    return total
+
+
+class Resampler:
+    """Converts one stream. Output sample m is the input at time m * from_rate / to_rate, so a signal of
+    n samples gives output_length(n) = ceil(n * to_rate / from_rate) samples. Call close() when done."""
+
+    up: int
+    down: int
+    half: int           # input samples on each side of the filter centre
+    width: int          # taps of one phase
+    phases: int
+    exact: bool         # one filter per output phase, no interpolation
+    taps: int           # float32 block of (phases + 1) * width
+    _buffer: int        # input of the stream that is still needed
+    _capacity: int
+    _held: int
+    _origin: int        # input index of _buffer[0]
+    _total: int         # input samples received
+    _next: int          # next output index
+
+    def __init__(self, from_rate: int, to_rate: int, quality: int = 1) -> None:
+        if from_rate <= 0 or to_rate <= 0 or from_rate > _MAX_RATE or to_rate > _MAX_RATE:
+            raise ValueError("sample rates must be between 1 and 10000000")
+        if quality < FAST or quality > VHQ:
+            raise ValueError("unknown resampling quality")
+        g: int = _gcd(from_rate, to_rate)
+        self.up = to_rate // g
+        self.down = from_rate // g
+        self.taps = 0
+        self._buffer = 0
+        self._capacity = 0
+        self._held = 0
+        self._origin = 0
+        self._total = 0
+        self._next = 0
+        attenuation: float = 80.0
+        passband: float = 0.85
+        if quality == HQ:
+            attenuation = 125.0
+            passband = 0.913
+        elif quality == VHQ:
+            attenuation = 150.0
+            passband = 0.95
+        ratio: float = min(1.0, float(to_rate) / float(from_rate))
+        cutoff: float = 0.5 * (1.0 + passband) * ratio
+        length: float = (attenuation - 7.95) / (2.285 * PI * (1.0 - passband))
+        self.half = int(0.5 * length / ratio) + 1
+        if self.up == self.down:
+            self.half = 0
+        self.width = 2 * self.half + 1
+        self.exact = self.up <= _MAX_PHASES
+        self.phases = self.up if self.exact else _MAX_PHASES
+        if self.up == self.down:
+            self.taps = alloc_f32(2)
+            mem.write_f32(self.taps, 1.0)
+            return
+        beta: float = 0.1102 * (attenuation - 8.7)
+        norm: float = _bessel_i0(beta)
+        self.taps = alloc_f32((self.phases + 1) * self.width)
+        for phase in range(self.phases + 1):
+            frac: float = float(phase) / float(self.phases)
+            for k in range(self.width):
+                t: float = float(k - self.half) - frac
+                u: float = t / float(self.half + 1)
+                w: float = 0.0
+                if u > -1.0 and u < 1.0:
+                    w = _bessel_i0(beta * math.sqrt(1.0 - u * u)) / norm
+                a: float = PI * cutoff * t
+                s: float = 1.0 if a > -0.000000001 and a < 0.000000001 else math.sin(a) / a
+                mem.write_f32(self.taps + (phase * self.width + k) * 4, cutoff * s * w)
+
+    def output_length(self, count: int) -> int:
+        return (count * self.up + self.down - 1) // self.down
+
+    def _sample(self, m: int, signal: int, first_index: int, count: int) -> float:
+        """Output m from `signal`, which holds input samples first_index .. first_index + count - 1;
+        input outside that range counts as silence."""
+        at: int = m * self.down
+        first: int = at // self.up - self.half - first_index
+        lo: int = 0 if first >= 0 else -first
+        hi: int = self.width if first + self.width <= count else count - first
+        if hi <= lo:
+            return 0.0
+        data: int = signal + (first + lo) * 4
+        rest: int = at % self.up
+        if self.exact:
+            return mem.dot_f32_span(self.taps + (rest * self.width + lo) * 4, data, hi - lo)
+        place: int = rest * self.phases
+        phase: int = place // self.up
+        blend: float = float(place % self.up) / float(self.up)
+        row: int = self.taps + (phase * self.width + lo) * 4
+        a: float = mem.dot_f32_span(row, data, hi - lo)
+        b: float = mem.dot_f32_span(row + self.width * 4, data, hi - lo)
+        return a + (b - a) * blend
+
+    def process(self, source: int, count: int, target: int) -> int:
+        """A whole signal at once: `count` float32 samples at `source` into `target`, which must hold
+        output_length(count) values. Returns that length. Does not touch the streaming state."""
+        n: int = self.output_length(count)
+        for m in range(n):
+            mem.write_f32(target + m * 4, self._sample(m, source, 0, count))
+        return n
+
+    def pending(self, count: int) -> int:
+        """The most samples push() of `count` more input samples, or flush() (count 0), can produce."""
+        return self.output_length(self._total + count) - self._next
+
+    def push(self, source: int, count: int, target: int) -> int:
+        """The next `count` samples of the stream; writes the output they complete (at most pending(count)
+        values) to `target` and returns how many."""
+        if count < 0:
+            raise ValueError("negative sample count")
+        if self._held + count > self._capacity:
+            capacity: int = (self._held + count) * 2 + self.width
+            grown: int = alloc_f32(capacity)
+            if self._held > 0:
+                mem.copy(grown, self._buffer, self._held * 4)
+            mem.free(self._buffer)
+            self._buffer = grown
+            self._capacity = capacity
+        if count > 0:
+            mem.copy(self._buffer + self._held * 4, source, count * 4)
+        self._held += count
+        self._total += count
+        made: int = 0
+        while (self._next * self.down) // self.up + self.half < self._total:
+            if self._next >= self.output_length(self._total):
+                break
+            mem.write_f32(target + made * 4, self._sample(self._next, self._buffer, self._origin, self._held))
+            made += 1
+            self._next += 1
+        drop: int = (self._next * self.down) // self.up - self.half - self._origin
+        drop = max(0, min(drop, self._held))
+        if drop > 0:
+            mem.copy(self._buffer, self._buffer + drop * 4, (self._held - drop) * 4)
+            self._held -= drop
+            self._origin += drop
+        return made
+
+    def flush(self, target: int) -> int:
+        """The end of the stream: writes the remaining output (pending(0) values) and starts over."""
+        n: int = self.output_length(self._total)
+        made: int = 0
+        while self._next < n:
+            mem.write_f32(target + made * 4, self._sample(self._next, self._buffer, self._origin, self._held))
+            made += 1
+            self._next += 1
+        self.reset()
+        return made
+
+    def reset(self) -> None:
+        self._held = 0
+        self._origin = 0
+        self._total = 0
+        self._next = 0
+
+    def close(self) -> None:
+        """Frees the memory. Safe to call twice; the object is unusable afterwards."""
+        mem.free(self.taps)
+        mem.free(self._buffer)
+        self.taps = 0
+        self._buffer = 0
+        self._capacity = 0
+        self.reset()
+
+
+def resample(samples: list[float], from_rate: int, to_rate: int, quality: int = 1) -> list[float]:
+    """The list form of Resampler.process. Builds the filter on each call."""
+    r: Resampler = Resampler(from_rate, to_rate, quality)
+    source: int = 0
+    target: int = 0
+    try:
+        source = f32_from_list(samples)
+        target = alloc_f32(r.output_length(len(samples)))
+        n: int = r.process(source, len(samples), target)
+        return f32_to_list(target, n)
+    finally:
+        mem.free(source)
+        mem.free(target)
+        r.close()

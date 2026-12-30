@@ -1,0 +1,69 @@
+# FFT of many lengths against a direct DFT, inverse round trips, STFT against librosa, ISTFT, windows.
+#   daomai run --path <repo> tests/test_fft_stft.tg <repo>/tests/vectors
+import math
+import mem
+
+from audio_features.buffers import alloc_f32, f32_from_list, f32_to_list
+from audio_features.fft import RealFft
+from audio_features.stft import Stft, window
+from support import require, floats, compare
+
+PI: float = 3.141592653589793
+
+
+def check_length(n: int) -> None:
+    fft: RealFft = RealFft(n)
+    signal: list[float] = []
+    for i in range(n):
+        signal.append(math.sin(float(i * i) * 0.37) + 0.1 * float(i % 3))
+        mem.write_f64(fft.frame + i * 8, signal[i])
+    fft.forward_frame()
+    worst: float = 0.0
+    for k in range(fft.bins):
+        re: float = 0.0
+        im: float = 0.0
+        for i in range(n):
+            a: float = 2.0 * PI * float((k * i) % n) / float(n)
+            re += signal[i] * math.cos(a)
+            im -= signal[i] * math.sin(a)
+        worst = max(worst, abs(re - mem.read_f64(fft.spectrum + k * 16)))
+        worst = max(worst, abs(im - mem.read_f64(fft.spectrum + k * 16 + 8)))
+    require(worst < 0.000000001 * float(n), "forward " + str(n) + " error " + str(worst))
+    for i in range(n):
+        mem.write_f64(fft.frame + i * 8, 0.0)
+    fft.inverse()
+    for i in range(n):
+        require(abs(mem.read_f64(fft.frame + i * 8) - signal[i]) < 0.000000001, "inverse " + str(n))
+    fft.close()
+
+
+def main() -> None:
+    lengths: list[int] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 16, 25, 30, 31, 50, 64, 97, 100, 200, 243, 256, 400, 402, 512, 1000, 1024]
+    for n in lengths:
+        check_length(n)
+    print("fft lengths ok", len(lengths))
+
+    hann: list[float] = window("hann", 4)
+    require(hann[0] == 0.0 and abs(hann[2] - 1.0) < 0.000000001, "periodic hann")
+    symmetric: list[float] = window("hamming", 5, False)
+    require(abs(symmetric[0] - symmetric[4]) < 0.000000001, "symmetric hamming")
+
+    x: list[float] = floats("signal.f32")
+    source: int = f32_from_list(x)
+    stft: Stft = Stft(512, 128, 400, "hann", True, "constant")
+    frames: int = stft.frames(len(x))
+    spectra: int = alloc_f32(frames * stft.bins * 2)
+    require(stft.complex(source, len(x), spectra) == frames, "frame count")
+    compare("stft vs librosa", f32_to_list(spectra, frames * stft.bins * 2), floats("stft_512_128_400.f32"), 0.0001)
+    back: int = alloc_f32(len(x))
+    stft.inverse(spectra, frames, back, len(x))
+    compare("istft round trip", f32_to_list(back, len(x)), x, 0.00001)
+    require(stft.frames(0) == 0, "no frames for no samples")
+    stft.close()
+    mem.free(source)
+    mem.free(spectra)
+    mem.free(back)
+    print("ok")
+
+
+main()

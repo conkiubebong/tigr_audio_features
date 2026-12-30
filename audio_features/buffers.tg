@@ -1,0 +1,27 @@
+"""Blocks of float32 samples in raw memory (`mem` addresses), the form every API of this module takes.
+
+A block from alloc_f32() or f32_from_list() belongs to the caller, who frees it with mem.free()."""
+import mem
+
+
+def alloc_f32(count: int) -> int:
+    """A zeroed block of `count` float32 values. Raises ValueError for a negative count."""
+    if count < 0:
+        raise ValueError("negative sample count")
+    return mem.alloc(count * 4 + 4)
+
+
+def f32_from_list(values: list[float]) -> int:
+    n: int = len(values)
+    block: int = alloc_f32(n)
+    for i in range(n):
+        mem.write_f32(block + i * 4, values[i])
+    return block
+
+
+def f32_to_list(block: int, count: int) -> list[float]:
+    out: list[float] = []
+    out.resize(count)
+    for i in range(count):
+        out[i] = mem.read_f32(block + i * 4)
+    return out
